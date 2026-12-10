@@ -1,0 +1,125 @@
+name: Collect GitHub Traffic
+
+on:
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: collect-traffic
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Collect traffic data
+        env:
+          TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+        run: |
+          python3 <<'PY'
+          import os
+          import csv
+          import json
+          import urllib.request
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["TRAFFIC_TOKEN"]
+
+          if not token:
+              raise RuntimeError("TRAFFIC_TOKEN is missing")
+
+          def get_traffic(endpoint):
+              url = (
+                  f"https://api.github.com/repos/"
+                  f"{repo}/traffic/{endpoint}?per=day"
+              )
+              request = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2026-03-10"
+                  }
+              )
+              with urllib.request.urlopen(
+                  request, timeout=30
+              ) as response:
+                  return json.load(response)
+
+          # Fetch the latest 14 days
+          views = get_traffic("views")
+          clones = get_traffic("clones")
+
+          # CSV file
+          path = Path("stats/traffic.csv")
+          path.parent.mkdir(parents=True, exist_ok=True)
+
+          fields = [
+              "date",
+              "views",
+              "unique_visitors",
+              "clones",
+              "unique_cloners"
+          ]
+
+          records = {}
+
+          # Load historical data
+          if path.exists():
+              with path.open(
+                  "r", encoding="utf-8", newline=""
+              ) as f:
+                  for row in csv.DictReader(f):
+                      records[row["date"]] = row
+
+          # Update views
+          for item in views["views"]:
+              date = item["timestamp"][:10]
+              row = records.setdefault(date, {"date": date})
+              row["views"] = item["count"]
+              row["unique_visitors"] = item["uniques"]
+
+          # Update clones
+          for item in clones["clones"]:
+              date = item["timestamp"][:10]
+              row = records.setdefault(date, {"date": date})
+              row["clones"] = item["count"]
+              row["unique_cloners"] = item["uniques"]
+
+          # Save all historical data
+          with path.open(
+              "w", encoding="utf-8", newline=""
+          ) as f:
+              writer = csv.DictWriter(f, fieldnames=fields)
+              writer.writeheader()
+
+              for date in sorted(records):
+                  writer.writerow(records[date])
+
+          print(f"Saved {len(records)} daily records")
+          PY
+
+      - name: Commit and push statistics
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add stats/traffic.csv
+
+          if git diff --cached --quiet; then
+            echo "No new traffic data"
+          else
+            git commit -m "Update GitHub traffic statistics"
+            git push
+          fi
